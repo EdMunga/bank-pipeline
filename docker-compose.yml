@@ -1,0 +1,182 @@
+version: "3.9"
+
+# A "network" lets all containers talk to each other by name
+# e.g. the api-gateway can reach kafka just by typing "kafka:9092"
+networks:
+  bank-net:
+    driver: bridge
+
+services:
+
+  # ─── ZOOKEEPER ────────────────────────────────────────────────────────────
+  # Kafka needs Zookeeper to manage its cluster state.
+  # Think of it as Kafka's "admin office" — you never talk to it directly.
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: zookeeper
+    networks:
+      - bank-net
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+
+  # ─── KAFKA ────────────────────────────────────────────────────────────────
+  # The message broker. Receives events from the API and delivers to consumers.
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: kafka
+    networks:
+      - bank-net
+    depends_on:
+      - zookeeper          # Kafka waits for zookeeper to be ready first
+    ports:
+      - "9092:9092"        # Exposes Kafka to your local machine for debugging
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      # PLAINTEXT_HOST = accessible from your laptop
+      # PLAINTEXT      = accessible from inside Docker network
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1   # 1 = fine for local dev (no cluster)
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"     # Topics created automatically on first use
+
+  # ─── REDIS ────────────────────────────────────────────────────────────────
+  # In-memory cache for account balances.
+  # Much faster than hitting the database for every balance check.
+  redis:
+    image: redis:7.2-alpine
+    container_name: redis
+    networks:
+      - bank-net
+    ports:
+      - "6379:6379"        # Standard Redis port
+    command: redis-server --appendonly yes   # Persist data to disk (survives restarts)
+
+  # ─── POSTGRESQL ───────────────────────────────────────────────────────────
+  # The permanent database. Every transaction is stored here forever.
+  postgres:
+    image: postgres:15-alpine
+    container_name: postgres
+    networks:
+      - bank-net
+    ports:
+      - "5433:5432"
+    environment:
+      POSTGRES_DB: bankdb
+      POSTGRES_USER: bankuser
+      POSTGRES_PASSWORD: bankpass
+    volumes:
+      # This runs our SQL schema file automatically when the DB first starts
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql
+
+  # ─── API GATEWAY ──────────────────────────────────────────────────────────
+  # The Node.js HTTP server your clients call.
+  # It receives deposit/transfer requests and publishes them to Kafka.
+  api-gateway:
+    build: ./api-gateway       # Builds from the Dockerfile in that folder
+    container_name: api-gateway
+    networks:
+      - bank-net
+    ports:
+      - "3001:3000"            # You'll send HTTP requests to localhost:3000
+    depends_on:
+      - kafka
+      - redis
+      - postgres
+    environment:
+      KAFKA_BROKER: kafka:9092
+      REDIS_URL: redis://redis:6379
+      POSTGRES_URL: postgresql://bankuser:bankpass@postgres:5432/bankdb
+    restart: on-failure
+
+  # ─── ANALYTICS SERVICE ──────────────────────────────────────────────────────
+  # FastAPI service exposing dashboard analytics from PostgreSQL.
+  analytics-service:
+    build: ./analytics-service
+    container_name: analytics-service
+    networks:
+      - bank-net
+    ports:
+      - "8000:8000"
+    depends_on:
+      - postgres
+    environment:
+      POSTGRES_URL: postgresql://bankuser:bankpass@postgres:5432/bankdb
+      PORT: "8000"
+    restart: on-failure
+
+  # ─── DASHBOARD (UI) ─────────────────────────────────────────────────────────
+  dashboard:
+    build: ./dashboard
+    container_name: dashboard
+    networks:
+      - bank-net
+    ports:
+      - "4000:4000"
+    depends_on:
+      - analytics-service
+      - fraud-service
+    restart: on-failure
+
+  # ─── FRAUD DETECTION SERVICE ────────────────────────────────────────────────
+  # Consumes bank.deposits and bank.transfers, analyzes for fraud,
+  # publishes alerts to bank.alerts topic and persists to PostgreSQL.
+  fraud-service:
+    build: ./fraud-service
+    container_name: fraud-service
+    networks:
+      - bank-net
+    ports:
+      - "8001:8001"
+    depends_on:
+      - kafka
+      - redis
+      - postgres
+    environment:
+      KAFKA_BROKER: kafka:9092
+      REDIS_URL: redis://redis:6379
+      POSTGRES_URL: postgresql://bankuser:bankpass@postgres:5432/bankdb
+      PORT: "8001"
+      RAPID_TRANSFER_WINDOW: "60"
+      RAPID_TRANSFER_LIMIT: "5"
+      LARGE_TRANSFER_THRESHOLD: "100000"
+      BALANCE_DRAIN_RATIO: "0.9"
+      DORMANT_DAYS: "90"
+    restart: on-failure
+
+  # ─── DEPOSIT CONSUMER ─────────────────────────────────────────────────────
+  # Listens to the "bank.deposits" Kafka topic.
+  # For each event: updates Redis balance + saves to Postgres.
+  deposit-consumer:
+    build: ./consumers/deposit-consumer
+    container_name: deposit-consumer
+    networks:
+      - bank-net
+    depends_on:
+      - kafka
+      - redis
+      - postgres
+    environment:
+      KAFKA_BROKER: kafka:9092
+      REDIS_URL: redis://redis:6379
+      POSTGRES_URL: postgresql://bankuser:bankpass@postgres:5432/bankdb
+    restart: on-failure
+
+  # ─── TRANSFER CONSUMER ────────────────────────────────────────────────────
+  # Listens to the "bank.transfers" Kafka topic.
+  # For each event: checks Redis balance, deducts/credits, saves to Postgres.
+  transfer-consumer:
+    build: ./consumers/transfer-consumer
+    container_name: transfer-consumer
+    networks:
+      - bank-net
+    depends_on:
+      - kafka
+      - redis
+      - postgres
+    environment:
+      KAFKA_BROKER: kafka:9092
+      REDIS_URL: redis://redis:6379
+      POSTGRES_URL: postgresql://bankuser:bankpass@postgres:5432/bankdb
+    restart: on-failure
