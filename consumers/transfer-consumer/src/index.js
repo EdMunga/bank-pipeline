@@ -2,6 +2,7 @@
 const { Kafka } = require("kafkajs");
 const Redis = require("ioredis");
 const { Pool } = require("pg");
+const { Queue } = require("bullmq");
 
 // ─── CONNECTIONS ──────────────────────────────────────────────────────────────
 const db = new Pool({ connectionString: process.env.POSTGRES_URL });
@@ -9,6 +10,12 @@ const db = new Pool({ connectionString: process.env.POSTGRES_URL });
 const redis = new Redis(process.env.REDIS_URL);
 redis.on("connect", () => console.log("✅ Connected to Redis"));
 redis.on("error", (err) => console.error("❌ Redis error:", err.message));
+
+// BullMQ queue for large transfer alerts (used by notification-worker)
+const transactionAlertsQueue = new Queue("transaction-alerts", {
+  connection: { host: "redis", port: 6379 },
+  defaultJobOptions: { attempts: 2 },
+});
 
 const kafka = new Kafka({
   clientId: "transfer-consumer",
@@ -163,6 +170,24 @@ async function processTransfer(event) {
 
   console.log(`✅ Redis cache updated for both accounts`);
   console.log(`🎉 Transfer complete: ${transaction_id}`);
+
+  // ── Step 6: Queue notification for large transfers (> $10k) ────────────
+  // This adds a job to the transaction-alerts BullMQ queue, which is
+  // processed by the notification-worker service.
+  if (parseFloat(amount) > 10000) {
+    try {
+      await transactionAlertsQueue.add("large-transfer", {
+        transaction_id,
+        from_account,
+        to_account,
+        amount: parseFloat(amount),
+        status: "completed",
+      });
+      console.log(`🔔 Large transfer alert queued to BullMQ ($${parseFloat(amount).toFixed(2)})`);
+    } catch (err) {
+      console.error("❌ Failed to queue large transfer alert:", err.message);
+    }
+  }
 }
 
 // ─── HELPER: RECORD A FAILED TRANSACTION ──────────────────────────────────────
@@ -222,6 +247,7 @@ process.on("SIGTERM", async () => {
   await consumer.disconnect();
   await redis.quit();
   await db.end();
+  await transactionAlertsQueue.close();
   process.exit(0);
 });
 

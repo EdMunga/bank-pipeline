@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 from app.db import get_db
 from app.schemas import (
     AccountSummary, TransactionSummary, DailyVolume,
-    TopAccount, FraudAlert, RecentTransfer,
+    TopAccount, FraudAlert, RecentTransfer, CompleteDeposit,
     DepositRequest, TransferRequest, CreateAccountRequest,
     TransactionResponse, BalanceResponse, AccountCreatedResponse,
 )
@@ -96,6 +96,29 @@ def get_recent_transfers(db: Session = Depends(get_db)):
                 type=r.type,
                 from_account=r.from_account,
                 to_account=r.to_account,
+                amount=float(r.amount),
+                status=r.status,
+                created_at=r.created_at.isoformat(),
+            ) for r in rows
+        ]
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/complete-deposits", response_model=list[CompleteDeposit])
+def get_complete_deposits(db: Session = Depends(get_db)):
+    try:
+        rows = db.execute(text("""
+            SELECT transaction_id, to_account AS account_no, amount, status, created_at
+            FROM transactions
+            WHERE type = 'deposit' AND status = 'completed'
+            ORDER BY created_at DESC
+            LIMIT 20
+        """)).fetchall()
+        return [
+            CompleteDeposit(
+                transaction_id=r.transaction_id,
+                account_no=r.account_no,
                 amount=float(r.amount),
                 status=r.status,
                 created_at=r.created_at.isoformat(),

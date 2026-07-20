@@ -1,6 +1,9 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from datetime import date
+from typing import Optional
 
+
+# ─── EXISTING READ SCHEMAS ────────────────────────────────────────────────────
 
 class AccountSummary(BaseModel):
     total_accounts: int
@@ -40,22 +43,26 @@ class HealthCheck(BaseModel):
     service: str
 
 
+# ─── NEW POST REQUEST SCHEMAS ─────────────────────────────────────────────────
+
 class DepositRequest(BaseModel):
-    account_no: str
-    amount: float
+    account_no: str = Field(..., example="ACC-001")
+    amount: float = Field(..., gt=0, example=500.00)
 
 
 class TransferRequest(BaseModel):
-    from_account: str
-    to_account: str
-    amount: float
+    from_account: str = Field(..., example="ACC-001")
+    to_account: str = Field(..., example="ACC-002")
+    amount: float = Field(..., gt=0, example=200.00)
 
 
 class CreateAccountRequest(BaseModel):
-    account_no: str
-    owner_name: str
-    initial_balance: float = 0.0
+    account_no: str = Field(..., example="ACC-004")
+    owner_name: str = Field(..., example="David Mensah")
+    initial_balance: float = Field(default=0.00, ge=0, example=1000.00)
 
+
+# ─── NEW POST RESPONSE SCHEMAS ────────────────────────────────────────────────
 
 class TransactionResponse(BaseModel):
     message: str
@@ -78,8 +85,16 @@ class AccountCreatedResponse(BaseModel):
 class RecentTransfer(BaseModel):
     transaction_id: str
     type: str
-    from_account: str | None
+    from_account: Optional[str] = None
     to_account: str
+    amount: float
+    status: str
+    created_at: str
+
+
+class CompleteDeposit(BaseModel):
+    transaction_id: str
+    account_no: str
     amount: float
     status: str
     created_at: str

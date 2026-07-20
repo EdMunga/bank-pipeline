@@ -52,6 +52,8 @@ services:
     ports:
       - "6379:6379"        # Standard Redis port
     command: redis-server --appendonly yes   # Persist data to disk (survives restarts)
+    volumes:
+      - redisdata:/data
 
   # ─── POSTGRESQL ───────────────────────────────────────────────────────────
   # The permanent database. Every transaction is stored here forever.
@@ -69,6 +71,8 @@ services:
     volumes:
       # This runs our SQL schema file automatically when the DB first starts
       - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql
+      # Persist database data so it survives container restarts
+      - pgdata:/var/lib/postgresql/data
 
   # ─── API GATEWAY ──────────────────────────────────────────────────────────
   # The Node.js HTTP server your clients call.
@@ -117,7 +121,36 @@ services:
     depends_on:
       - analytics-service
       - fraud-service
+      - finance-gpt
     restart: on-failure
+
+  # ─── FINANCE GPT ─────────────────────────────────────────────────────────────
+  # AI-powered natural-language query assistant for the bank pipeline database.
+  finance-gpt:
+    build: ./finance-gpt
+    container_name: finance-gpt
+    networks:
+      - bank-net
+    ports:
+      - "5001:5001"
+    depends_on:
+      - postgres
+    environment:
+      GROQ_API_KEY: ${GROQ_API_KEY}
+      POSTGRES_URL: postgresql://bankuser:bankpass@postgres:5432/bankdb
+    restart: on-failure
+
+  # ─── FINANCE GPT UI ──────────────────────────────────────────────────────────
+  # Chat interface for FinanceGPT — served beautifully.
+  finance-gpt-ui:
+    build: ./finance-gpt-ui
+    container_name: finance-gpt-ui
+    networks:
+      - bank-net
+    ports:
+      - "5002:5000"
+    depends_on:
+      - finance-gpt
 
   # ─── FRAUD DETECTION SERVICE ────────────────────────────────────────────────
   # Consumes bank.deposits and bank.transfers, analyzes for fraud,
@@ -163,6 +196,27 @@ services:
       POSTGRES_URL: postgresql://bankuser:bankpass@postgres:5432/bankdb
     restart: on-failure
 
+  # ─── NOTIFICATION WORKER ──────────────────────────────────────────────────
+  # BullMQ-based notification service that processes fraud alerts,
+  # large transaction alerts, and generates daily summary reports.
+  notification-worker:
+    build: ./notification-worker
+    container_name: notification-worker
+    networks:
+      - bank-net
+    ports:
+      - "3002:3002"
+    depends_on:
+      - redis
+      - kafka
+      - postgres
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      KAFKA_BROKER: kafka:9092
+      POSTGRES_URL: postgresql://bankuser:bankpass@postgres:5432/bankdb
+    restart: on-failure
+
   # ─── TRANSFER CONSUMER ────────────────────────────────────────────────────
   # Listens to the "bank.transfers" Kafka topic.
   # For each event: checks Redis balance, deducts/credits, saves to Postgres.
@@ -180,3 +234,7 @@ services:
       REDIS_URL: redis://redis:6379
       POSTGRES_URL: postgresql://bankuser:bankpass@postgres:5432/bankdb
     restart: on-failure
+
+volumes:
+  pgdata:
+  redisdata:
